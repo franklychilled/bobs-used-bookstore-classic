@@ -1,54 +1,78 @@
 ﻿using System;
-using Microsoft.Owin;
 using System.Security.Claims;
 using System.Threading.Tasks;
-using System.Web;
 using Bookstore.Domain.Customers;
+using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Authentication.Cookies;
+using Microsoft.AspNetCore.Http;
 
 namespace Bookstore.Web.Helpers
 {
-    public class LocalAuthenticationMiddleware : OwinMiddleware
+    /// <summary>
+    /// ASP.NET Core middleware that provides local (non-Cognito) authentication for
+    /// development / local-mode use.  This replaces the former OWIN-based
+    /// LocalAuthenticationMiddleware that depended on Microsoft.Owin and
+    /// HttpContext.Current, neither of which exist in .NET 8.
+    /// </summary>
+    public class LocalAuthenticationMiddleware : IMiddleware
     {
         private const string UserId = "FB6135C7-1464-4A72-B74E-4B63D343DD09";
+        private const string LocalAuthCookie = "LocalAuthentication";
 
         private readonly ICustomerService _customerService;
 
-        public LocalAuthenticationMiddleware(OwinMiddleware next, ICustomerService customerService) : base(next)
+        public LocalAuthenticationMiddleware(ICustomerService customerService)
         {
             _customerService = customerService;
         }
 
-        public override async Task Invoke(IOwinContext context)
+        public async Task InvokeAsync(HttpContext context, RequestDelegate next)
         {
-            if (context.Request.Path.Value.StartsWith("/Authentication/Login"))
+            if (context.Request.Path.StartsWithSegments("/Authentication/Login"))
             {
-                CreateClaimsPrincipal(context);
+                var principal = BuildClaimsPrincipal();
 
-                await SaveCustomerDetailsAsync();
+                // Sign the user in via the cookie handler so the identity is
+                // persisted across requests (replaces the legacy HttpCookie approach).
+                await context.SignInAsync(
+                    CookieAuthenticationDefaults.AuthenticationScheme,
+                    principal,
+                    new AuthenticationProperties
+                    {
+                        IsPersistent = true,
+                        ExpiresUtc = DateTimeOffset.UtcNow.AddDays(1)
+                    });
 
-                var userCookie = new HttpCookie("LocalAuthentication") { Expires = DateTime.Now.AddDays(1) };
+                // Attach to the current request so downstream code sees the identity.
+                context.User = principal;
 
-                HttpContext.Current.Response.Cookies.Add(userCookie);
+                await SaveCustomerDetailsAsync(principal);
 
                 context.Response.Redirect("/");
+                return;
             }
-            else if (HttpContext.Current.Request.Cookies["LocalAuthentication"] != null)
-            {
-                CreateClaimsPrincipal(context);
 
-                await SaveCustomerDetailsAsync();
-
-                await Next.Invoke(context);
-            }
-            else
+            // For every other request: if the user already holds a valid auth cookie
+            // the cookie middleware will have populated context.User automatically.
+            // We only need to persist the customer record when the user is authenticated.
+            if (context.User.Identity?.IsAuthenticated == true)
             {
-                await Next.Invoke(context);
+                await SaveCustomerDetailsAsync(context.User);
             }
+
+            await next(context);
         }
 
-        private void CreateClaimsPrincipal(IOwinContext context)
+        // ------------------------------------------------------------------
+        // Helpers
+        // ------------------------------------------------------------------
+
+        private static ClaimsPrincipal BuildClaimsPrincipal()
         {
-            var identity = new ClaimsIdentity("Application");
+            var identity = new ClaimsIdentity(
+                CookieAuthenticationDefaults.AuthenticationScheme,
+                ClaimTypes.Name,
+                ClaimTypes.Role);
 
             identity.AddClaim(new Claim(ClaimTypes.Name, "bookstoreuser"));
             identity.AddClaim(new Claim("nameidentifier", UserId));
@@ -56,18 +80,25 @@ namespace Bookstore.Web.Helpers
             identity.AddClaim(new Claim("family_name", "User"));
             identity.AddClaim(new Claim(ClaimTypes.Role, "Administrators"));
 
-            context.Request.User = new ClaimsPrincipal(identity);
+            return new ClaimsPrincipal(identity);
         }
 
-        private async Task SaveCustomerDetailsAsync()
+        private async Task SaveCustomerDetailsAsync(System.Security.Principal.IPrincipal principal)
         {
-            var identity = (ClaimsIdentity)HttpContext.Current.User.Identity;
+            var identity = principal.Identity as ClaimsIdentity;
+            if (identity == null) return;
+
+            var sub = identity.FindFirst("nameidentifier")?.Value;
+            if (string.IsNullOrWhiteSpace(sub)) return;
+
+            var givenName = identity.FindFirst("given_name")?.Value ?? string.Empty;
+            var familyName = identity.FindFirst("family_name")?.Value ?? string.Empty;
 
             var dto = new CreateOrUpdateCustomerDto(
-                identity.FindFirst("nameidentifier").Value,
-                identity.Name,
-                identity.FindFirst("given_name").Value,
-                identity.FindFirst("family_name").Value);
+                sub,
+                identity.Name ?? string.Empty,
+                givenName,
+                familyName);
 
             await _customerService.CreateOrUpdateCustomerAsync(dto);
         }

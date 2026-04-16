@@ -1,34 +1,46 @@
-﻿using Microsoft.Owin;
-using System;
-using System.Drawing;
-using System.Net;
-using System.Web;
+﻿using System;
+using Microsoft.AspNetCore.Http;
 
 namespace Bookstore.Web.Helpers
 {
+    /// <summary>
+    /// Extension methods for <see cref="HttpContext"/> that provide helpers
+    /// previously available via OWIN or System.Web types.
+    /// </summary>
     public static class HttpContextExtensions
     {
-        public static string GetShoppingCartCorrelationId(this HttpContextBase context)
+        private const string CookieKey = "ShoppingCartId";
+
+        /// <summary>
+        /// Returns a stable shopping-cart correlation ID for the current request.
+        /// The ID is persisted in a browser cookie so anonymous users keep the
+        /// same cart across requests.  For authenticated users the sub-claim is
+        /// used as the stable identifier.
+        /// </summary>
+        public static string GetShoppingCartCorrelationId(this HttpContext context)
         {
-            var CookieKey = "ShoppingCartId";
-
-            var cookieOptions = new CookieOptions
-            {
-                Expires = DateTime.Now.AddYears(1),
-                Path = "/"
-            };
-
-            HttpCookie cookie = context.Request.Cookies[CookieKey];
-            string shoppingCartClientId = cookie != null ? cookie.Value : null;
-
-            //var shoppingCartClientId = context.Request.Cookies[CookieKey].Value;
+            // Try to read an existing cookie value.
+            string? shoppingCartClientId = context.Request.Cookies[CookieKey];
 
             if (string.IsNullOrWhiteSpace(shoppingCartClientId))
             {
-                shoppingCartClientId = context.User.Identity.IsAuthenticated ? context.User.GetSub() : Guid.NewGuid().ToString();
+                // Fall back to the authenticated user's sub-claim, or a new GUID.
+                shoppingCartClientId = context.User.Identity?.IsAuthenticated == true
+                    ? context.User.GetSub()
+                    : Guid.NewGuid().ToString();
             }
 
-            context.Response.Cookies.Add(new HttpCookie(CookieKey, shoppingCartClientId));
+            // Refresh / set the cookie using the native ASP.NET Core API.
+            context.Response.Cookies.Append(
+                CookieKey,
+                shoppingCartClientId,
+                new CookieOptions
+                {
+                    Expires = DateTimeOffset.UtcNow.AddYears(1),
+                    Path = "/",
+                    HttpOnly = true,
+                    SameSite = SameSiteMode.Lax
+                });
 
             return shoppingCartClientId;
         }
